@@ -1,7 +1,9 @@
+import { publicOutageWindow } from '../public/outage-window';
 import { Hono } from 'hono';
 import { z } from 'zod';
 
 import type { Env } from '../env';
+import { readLatencyPoints, latencyStatistics } from '../public/latency-points';
 import { hasValidAdminTokenRequest } from '../middleware/auth';
 import { AppError, handleError, handleNotFound } from '../middleware/errors';
 import { cachePublic } from '../middleware/cache-public';
@@ -25,6 +27,7 @@ import {
   filterStatusPageScopedMonitorIds,
   incidentStatusPageVisibilityPredicate,
   listStatusPageVisibleMonitorIds,
+  maintenanceWindowStatusPageVisibilityPredicate,
   monitorVisibilityPredicate,
   shouldIncludeStatusPageScopedItem,
 } from '../public/visibility';
@@ -59,10 +62,7 @@ function withVisibilityAwareCaching(res: Response, includeHiddenMonitors: boolea
   return includeHiddenMonitors ? applyPrivateNoStore(res) : appendAuthorizationVary(res);
 }
 
-function createTrace(c: {
-  env: Env;
-  req: { header(name: string): string | undefined };
-}): Trace {
+function createTrace(c: { env: Env; req: { header(name: string): string | undefined } }): Trace {
   return new Trace(
     resolveTraceOptions({
       header: (name) => c.req.header(name),
@@ -297,6 +297,9 @@ async function listPublicMaintenanceWindowsPage(opts: {
 }> {
   const limitPlusOne = opts.limit + 1;
   const batchLimit = Math.max(50, limitPlusOne);
+  const maintenanceVisibilitySql = maintenanceWindowStatusPageVisibilityPredicate(
+    opts.includeHiddenMonitors,
+  );
   let seekCursor = opts.cursor;
   const collected: Array<{ row: MaintenanceWindowRow; monitorIds: number[] }> = [];
 
@@ -308,6 +311,7 @@ async function listPublicMaintenanceWindowsPage(opts: {
               SELECT id, title, message, starts_at, ends_at, created_at
               FROM maintenance_windows
               WHERE ends_at <= ?1
+                AND ${maintenanceVisibilitySql}
                 AND id < ?3
               ORDER BY id DESC
               LIMIT ?2
@@ -321,6 +325,7 @@ async function listPublicMaintenanceWindowsPage(opts: {
               SELECT id, title, message, starts_at, ends_at, created_at
               FROM maintenance_windows
               WHERE ends_at <= ?1
+                AND ${maintenanceVisibilitySql}
               ORDER BY id DESC
               LIMIT ?2
             `,
@@ -370,19 +375,8 @@ async function listPublicMaintenanceWindowsPage(opts: {
     maintenance_windows: collected
       .slice(0, opts.limit)
       .map(({ row, monitorIds }) => maintenanceWindowRowToApi(row, monitorIds)),
-    next_cursor:
-      collected.length > opts.limit ? (collected[opts.limit - 1]?.row.id ?? null) : null,
+    next_cursor: collected.length > opts.limit ? (collected[opts.limit - 1]?.row.id ?? null) : null,
   };
-}
-
-function jsonNumberLiteral(value: number | null | undefined): string {
-  return typeof value === 'number' && Number.isFinite(value) ? String(Math.round(value)) : 'null';
-}
-
-function jsonArrayLiteral(value: string | null | undefined): string {
-  if (typeof value !== 'string') return '[]';
-  const trimmed = value.trim();
-  return trimmed.startsWith('[') && trimmed.endsWith(']') ? trimmed : '[]';
 }
 
 function takeBatchRows<T>(result: { results?: unknown[] | undefined } | null | undefined): T[] {
@@ -521,6 +515,7 @@ async function computePartialUptimeTotalsSql(
           SELECT monitor_id, MIN(checked_at) AS first_check_at
           FROM check_results
           WHERE monitor_id IN (SELECT monitor_id FROM input)
+            AND bucket_start_at >= (?1) - 3599
             AND checked_at >= ?1
             AND checked_at < ?2
           GROUP BY monitor_id
@@ -574,6 +569,7 @@ async function computePartialUptimeTotalsSql(
           FROM check_results cr
           JOIN effective e ON e.monitor_id = cr.monitor_id
           WHERE e.start_at IS NOT NULL
+            AND cr.bucket_start_at >= (max(0, e.start_at - e.interval_sec * 2)) - 3599
             AND cr.checked_at >= max(0, e.start_at - e.interval_sec * 2)
             AND cr.checked_at < ?2
         ),
@@ -721,6 +717,8 @@ async function computePartialUptimeTotalsLegacy(
         SELECT checked_at, status
         FROM check_results
         WHERE monitor_id = ?1
+          AND storage_shard = CAST((?1 - 1) / 4 AS INTEGER)
+          AND bucket_start_at >= (?2) - 3599
           AND checked_at >= ?2
           AND checked_at < ?3
         ORDER BY checked_at
@@ -830,62 +828,30 @@ async function buildCompactLatencyResponseJson(opts: {
   rangeStart: number;
   rangeEnd: number;
 }): Promise<string> {
-  const row = await opts.db
-    .prepare(
-      `
-        WITH ordered_points AS (
-          SELECT
-            checked_at,
-            CASE status
-              WHEN 'up' THEN 'u'
-              WHEN 'down' THEN 'd'
-              WHEN 'maintenance' THEN 'm'
-              ELSE 'x'
-            END AS status_code,
-            latency_ms
-          FROM check_results
-          WHERE monitor_id = ?1
-            AND checked_at >= ?2
-            AND checked_at <= ?3
-          ORDER BY checked_at
-        ),
-        up_latencies AS (
-          SELECT
-            latency_ms,
-            row_number() OVER (ORDER BY latency_ms) AS rn,
-            count(*) OVER () AS cnt
-          FROM ordered_points
-          WHERE status_code = 'u'
-            AND latency_ms IS NOT NULL
+  const points = await readLatencyPoints(opts.db, opts.monitor.id, opts.rangeStart, opts.rangeEnd);
+  const stats = latencyStatistics(points);
+  return JSON.stringify({
+    monitor: opts.monitor,
+    range: opts.range,
+    range_start_at: opts.rangeStart,
+    range_end_at: opts.rangeEnd,
+    ...stats,
+    points: {
+      checked_at: points.map((p) => p.checked_at),
+      status_codes: points
+        .map((p) =>
+          p.status === 'up'
+            ? 'u'
+            : p.status === 'down'
+              ? 'd'
+              : p.status === 'maintenance'
+                ? 'm'
+                : 'x',
         )
-        SELECT
-          COALESCE((SELECT json_group_array(checked_at) FROM ordered_points), '[]') AS checked_at_json,
-          COALESCE((SELECT group_concat(status_code, '') FROM ordered_points), '') AS status_codes,
-          COALESCE((SELECT json_group_array(latency_ms) FROM ordered_points), '[]') AS latency_ms_json,
-          CAST(round((SELECT avg(latency_ms) FROM up_latencies)) AS INTEGER) AS avg_latency_ms,
-          (
-            SELECT latency_ms
-            FROM up_latencies
-            WHERE rn = ((95 * cnt + 99) / 100)
-            LIMIT 1
-          ) AS p95_latency_ms
-      `,
-    )
-    .bind(opts.monitor.id, opts.rangeStart, opts.rangeEnd)
-    .first<{
-      checked_at_json: string | null;
-      status_codes: string | null;
-      latency_ms_json: string | null;
-      avg_latency_ms: number | null;
-      p95_latency_ms: number | null;
-    }>();
-
-  const monitorJson = JSON.stringify({
-    id: opts.monitor.id,
-    name: opts.monitor.name,
+        .join(''),
+      latency_ms: points.map((p) => p.latency_ms),
+    },
   });
-
-  return `{"monitor":${monitorJson},"range":"${opts.range}","range_start_at":${opts.rangeStart},"range_end_at":${opts.rangeEnd},"avg_latency_ms":${jsonNumberLiteral(row?.avg_latency_ms)},"p95_latency_ms":${jsonNumberLiteral(row?.p95_latency_ms)},"points":{"checked_at":${jsonArrayLiteral(row?.checked_at_json)},"status_codes":${JSON.stringify(row?.status_codes ?? '')},"latency_ms":${jsonArrayLiteral(row?.latency_ms_json)}}}`;
 }
 
 export const publicUiRoutes = new Hono<{ Bindings: Env }>();
@@ -904,18 +870,31 @@ registerPublicUiAnalyticsRoutes(publicUiRoutes);
 
 publicUiRoutes.get('/incidents', async (c) => {
   const includeHiddenMonitors = isAuthorizedStatusAdminRequest(c);
-  const limit = z.coerce.number().int().min(1).max(200).optional().default(20).parse(c.req.query('limit'));
+  const limit = z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(200)
+    .optional()
+    .default(20)
+    .parse(c.req.query('limit'));
   const cursor = z.coerce.number().int().positive().optional().parse(c.req.query('cursor'));
   const resolvedOnly =
-    z.coerce.number().int().min(0).max(1).optional().default(0).parse(c.req.query('resolved_only')) === 1;
+    z.coerce
+      .number()
+      .int()
+      .min(0)
+      .max(1)
+      .optional()
+      .default(0)
+      .parse(c.req.query('resolved_only')) === 1;
   const incidentVisibilitySql = incidentStatusPageVisibilityPredicate(includeHiddenMonitors);
 
   let active: IncidentRow[] = [];
   let remaining = limit;
   if (!resolvedOnly) {
-    const { results } = await c.env.DB
-      .prepare(
-        `
+    const { results } = await c.env.DB.prepare(
+      `
           SELECT id, title, status, impact, message, started_at, resolved_at
           FROM incidents
           WHERE status != 'resolved'
@@ -923,7 +902,7 @@ publicUiRoutes.get('/incidents', async (c) => {
           ORDER BY started_at DESC, id DESC
           LIMIT ?1
         `,
-      )
+    )
       .bind(limit)
       .all<IncidentRow>();
     active = results ?? [];
@@ -946,25 +925,23 @@ publicUiRoutes.get('/incidents', async (c) => {
 
     while (collected.length < resolvedLimitPlusOne) {
       const { results } = seekCursor
-        ? await c.env.DB
-            .prepare(
-              `
+        ? await c.env.DB.prepare(
+            `
                 ${baseSql}
                   AND id < ?2
                 ORDER BY id DESC
                 LIMIT ?1
               `,
-            )
+          )
             .bind(batchLimit, seekCursor)
             .all<IncidentRow>()
-        : await c.env.DB
-            .prepare(
-              `
+        : await c.env.DB.prepare(
+            `
                 ${baseSql}
                 ORDER BY id DESC
                 LIMIT ?1
               `,
-            )
+          )
             .bind(batchLimit)
             .all<IncidentRow>();
 
@@ -1018,7 +995,14 @@ publicUiRoutes.get('/incidents', async (c) => {
 
 publicUiRoutes.get('/maintenance-windows', async (c) => {
   const includeHiddenMonitors = isAuthorizedStatusAdminRequest(c);
-  const limit = z.coerce.number().int().min(1).max(200).optional().default(20).parse(c.req.query('limit'));
+  const limit = z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(200)
+    .optional()
+    .default(20)
+    .parse(c.req.query('limit'));
   const cursor = z.coerce.number().int().positive().optional().parse(c.req.query('cursor'));
   const now = Math.floor(Date.now() / 1000);
 
@@ -1057,8 +1041,7 @@ publicUiRoutes.get('/monitors/:id/day-context', async (c) => {
             WHERE id = ?1 AND is_active = 1
               AND ${monitorVisibilityPredicate(includeHiddenMonitors)}
           `,
-        )
-          .bind(id),
+        ).bind(id),
         preparePublicUiStatement(
           c.env.DB,
           `
@@ -1071,8 +1054,7 @@ publicUiRoutes.get('/monitors/:id/day-context', async (c) => {
             ORDER BY mw.starts_at ASC, mw.id ASC
             LIMIT 50
           `,
-        )
-          .bind(id, dayStartAt, dayEndAt),
+        ).bind(id, dayStartAt, dayEndAt),
         preparePublicUiStatement(
           c.env.DB,
           `
@@ -1085,8 +1067,7 @@ publicUiRoutes.get('/monitors/:id/day-context', async (c) => {
             ORDER BY i.started_at ASC, i.id ASC
             LIMIT 50
           `,
-        )
-          .bind(id, dayStartAt, dayEndAt),
+        ).bind(id, dayStartAt, dayEndAt),
       ]),
   );
   const monitor = takeBatchFirstRow<{ id: number }>(monitorResult);
@@ -1131,8 +1112,7 @@ publicUiRoutes.get('/monitors/:id/day-context', async (c) => {
           WHERE maintenance_window_id IN (${placeholders})
           ORDER BY maintenance_window_id, monitor_id
         `,
-      )
-        .bind(...maintenanceIds),
+      ).bind(...maintenanceIds),
     );
   }
 
@@ -1148,8 +1128,7 @@ publicUiRoutes.get('/monitors/:id/day-context', async (c) => {
           WHERE incident_id IN (${placeholders})
           ORDER BY incident_id, created_at, id
         `,
-      )
-        .bind(...incidentIds),
+      ).bind(...incidentIds),
     );
 
     expansionIndexes.incidentMonitorIds = expansionStatements.length;
@@ -1162,15 +1141,17 @@ publicUiRoutes.get('/monitors/:id/day-context', async (c) => {
           WHERE incident_id IN (${placeholders})
           ORDER BY incident_id, monitor_id
         `,
-      )
-        .bind(...incidentIds),
+      ).bind(...incidentIds),
     );
   }
 
   const expansionResults =
     expansionStatements.length === 0
       ? []
-      : await trace.timeAsync('expansion_queries', async () => await c.env.DB.batch(expansionStatements));
+      : await trace.timeAsync(
+          'expansion_queries',
+          async () => await c.env.DB.batch(expansionStatements),
+        );
   const monitorIdsByWindowId =
     expansionIndexes.windowMonitorIds === -1
       ? new Map<number, number[]>()
@@ -1202,7 +1183,10 @@ publicUiRoutes.get('/monitors/:id/day-context', async (c) => {
   const visibleMonitorIds = includeHiddenMonitors
     ? new Set<number>()
     : await trace.timeAsync('visibility_query', async () => {
-        const scopedMonitorIds = [...monitorIdsByWindowId.values(), ...monitorIdsByIncidentId.values()].flat();
+        const scopedMonitorIds = [
+          ...monitorIdsByWindowId.values(),
+          ...monitorIdsByIncidentId.values(),
+        ].flat();
         return scopedMonitorIds.length === 0
           ? new Set<number>()
           : listStatusPageVisibleMonitorIds(c.env.DB, scopedMonitorIds);
@@ -1248,18 +1232,24 @@ publicUiRoutes.get('/monitors/:id/outages', async (c) => {
   const includeHiddenMonitors = isAuthorizedStatusAdminRequest(c);
   const id = z.coerce.number().int().positive().parse(c.req.param('id'));
   const range = z.enum(['30d']).optional().default('30d').parse(c.req.query('range'));
-  const limit = z.coerce.number().int().min(1).max(200).optional().default(200).parse(c.req.query('limit'));
+  const limit = z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(200)
+    .optional()
+    .default(200)
+    .parse(c.req.query('limit'));
   const cursor = z.coerce.number().int().positive().optional().parse(c.req.query('cursor'));
 
-  const monitor = await c.env.DB
-    .prepare(
-      `
+  const monitor = await c.env.DB.prepare(
+    `
         SELECT id, created_at
         FROM monitors
         WHERE id = ?1 AND is_active = 1
           AND ${monitorVisibilityPredicate(includeHiddenMonitors)}
       `,
-    )
+  )
     .bind(id)
     .first<{ id: number; created_at: number }>();
   if (!monitor) {
@@ -1267,8 +1257,11 @@ publicUiRoutes.get('/monitors/:id/outages', async (c) => {
   }
 
   const now = Math.floor(Date.now() / 1000);
-  const rangeEnd = Math.floor(now / 60) * 60;
-  const rangeStart = Math.max(rangeEnd - 30 * 86400, monitor.created_at);
+  const { rangeStart, rangeEnd } = publicOutageWindow(
+    now,
+    monitor.created_at,
+    c.req.query('day_start_at'),
+  );
   const take = limit + 1;
   const sqlBase = `
     SELECT id, started_at, ended_at, initial_error, last_error
@@ -1279,15 +1272,14 @@ publicUiRoutes.get('/monitors/:id/outages', async (c) => {
   `;
 
   const { results } = cursor
-    ? await c.env.DB
-        .prepare(
-          `
+    ? await c.env.DB.prepare(
+        `
             ${sqlBase}
               AND id < ?4
             ORDER BY id DESC
             LIMIT ?5
           `,
-        )
+      )
         .bind(id, rangeEnd, rangeStart, cursor, take)
         .all<{
           id: number;
@@ -1296,14 +1288,13 @@ publicUiRoutes.get('/monitors/:id/outages', async (c) => {
           initial_error: string | null;
           last_error: string | null;
         }>()
-    : await c.env.DB
-        .prepare(
-          `
+    : await c.env.DB.prepare(
+        `
             ${sqlBase}
             ORDER BY id DESC
             LIMIT ?4
           `,
-        )
+      )
         .bind(id, rangeEnd, rangeStart, take)
         .all<{
           id: number;
@@ -1336,16 +1327,20 @@ publicUiRoutes.get('/monitors/:id/outages', async (c) => {
   );
 });
 
-publicUiRoutes.get('/monitors/:id/latency', async (c) => {
-  const includeHiddenMonitors = isAuthorizedStatusAdminRequest(c);
-  const id = z.coerce.number().int().positive().parse(c.req.param('id'));
-  const range = latencyRangeSchema.optional().default('24h').parse(c.req.query('range'));
-  const format = c.req.query('format');
-  if (format !== 'compact-v1') {
+export async function compactLatencyResponse(input: {
+  db: D1Database;
+  monitorId: unknown;
+  range: unknown;
+  format: unknown;
+  includeHiddenMonitors: boolean;
+  now?: number;
+}): Promise<Response> {
+  const includeHiddenMonitors = input.includeHiddenMonitors;
+  const id = z.coerce.number().int().positive().parse(input.monitorId);
+  const range = latencyRangeSchema.optional().default('24h').parse(input.range);
+  if (input.format !== 'compact-v1')
     throw new AppError(400, 'INVALID_ARGUMENT', 'Unsupported latency format');
-  }
-
-  const monitor = await c.env.DB
+  const monitor = await input.db
     .prepare(
       `
         SELECT id, name
@@ -1360,11 +1355,11 @@ publicUiRoutes.get('/monitors/:id/latency', async (c) => {
     throw new AppError(404, 'NOT_FOUND', 'Monitor not found');
   }
 
-  const now = Math.floor(Date.now() / 1000);
-  const rangeEnd = Math.floor(now / 60) * 60;
+  const now = input.now ?? Math.floor(Date.now() / 1000);
+  const rangeEnd = now;
   const rangeStart = rangeEnd - 24 * 60 * 60;
   const bodyJson = await buildCompactLatencyResponseJson({
-    db: c.env.DB,
+    db: input.db,
     monitor,
     range,
     rangeStart,
@@ -1377,7 +1372,17 @@ publicUiRoutes.get('/monitors/:id/latency', async (c) => {
     }),
     includeHiddenMonitors,
   );
-});
+}
+
+publicUiRoutes.get('/monitors/:id/latency', (c) =>
+  compactLatencyResponse({
+    db: c.env.DB,
+    monitorId: c.req.param('id'),
+    range: c.req.query('range'),
+    format: c.req.query('format'),
+    includeHiddenMonitors: isAuthorizedStatusAdminRequest(c),
+  }),
+);
 
 publicUiRoutes.get('/monitors/:id/uptime', async (c) => {
   const includeHiddenMonitors = isAuthorizedStatusAdminRequest(c);
@@ -1414,8 +1419,7 @@ publicUiRoutes.get('/monitors/:id/uptime', async (c) => {
         WHERE m.id = ?1 AND m.is_active = 1
           AND ${monitorVisibilityPredicate(includeHiddenMonitors, 'm')}
       `,
-    )
-      .bind(id),
+    ).bind(id),
   );
 
   windowIndexes.firstCheck = windowBatchStatements.length;
@@ -1426,13 +1430,14 @@ publicUiRoutes.get('/monitors/:id/uptime', async (c) => {
         SELECT checked_at
         FROM check_results
         WHERE monitor_id = ?1
+          AND storage_shard = CAST((?1 - 1) / 4 AS INTEGER)
+          AND bucket_start_at >= (?2) - 3599
           AND checked_at >= ?2
           AND checked_at < ?3
         ORDER BY checked_at
         LIMIT 1
       `,
-    )
-      .bind(id, requestedRangeStart, rangeEnd),
+    ).bind(id, requestedRangeStart, rangeEnd),
   );
 
   if (startDay === endDay) {
@@ -1451,6 +1456,7 @@ publicUiRoutes.get('/monitors/:id/uptime', async (c) => {
             SELECT monitor_id, MIN(checked_at) AS first_check_at
             FROM check_results
             WHERE monitor_id IN (SELECT monitor_id FROM input)
+              AND bucket_start_at >= (?1) - 3599
               AND checked_at >= ?1
               AND checked_at < ?2
             GROUP BY monitor_id
@@ -1504,6 +1510,7 @@ publicUiRoutes.get('/monitors/:id/uptime', async (c) => {
             FROM check_results cr
             JOIN effective e ON e.monitor_id = cr.monitor_id
             WHERE e.start_at IS NOT NULL
+              AND cr.bucket_start_at >= (max(0, e.start_at - e.interval_sec * 2)) - 3599
               AND cr.checked_at >= max(0, e.start_at - e.interval_sec * 2)
               AND cr.checked_at < ?2
           ),
@@ -1602,8 +1609,7 @@ publicUiRoutes.get('/monitors/:id/uptime', async (c) => {
           LEFT JOIN unknown_overlap o ON o.monitor_id = e.monitor_id
           WHERE e.start_at IS NOT NULL
         `,
-      )
-        .bind(requestedRangeStart, rangeEnd, id),
+      ).bind(requestedRangeStart, rangeEnd, id),
     );
   } else {
     const startPartialEnd = Math.min(rangeEnd, startDay + 86400);
@@ -1622,6 +1628,7 @@ publicUiRoutes.get('/monitors/:id/uptime', async (c) => {
             SELECT monitor_id, MIN(checked_at) AS first_check_at
             FROM check_results
             WHERE monitor_id IN (SELECT monitor_id FROM input)
+              AND bucket_start_at >= (?1) - 3599
               AND checked_at >= ?1
               AND checked_at < ?2
             GROUP BY monitor_id
@@ -1675,6 +1682,7 @@ publicUiRoutes.get('/monitors/:id/uptime', async (c) => {
             FROM check_results cr
             JOIN effective e ON e.monitor_id = cr.monitor_id
             WHERE e.start_at IS NOT NULL
+              AND cr.bucket_start_at >= (max(0, e.start_at - e.interval_sec * 2)) - 3599
               AND cr.checked_at >= max(0, e.start_at - e.interval_sec * 2)
               AND cr.checked_at < ?2
           ),
@@ -1773,8 +1781,7 @@ publicUiRoutes.get('/monitors/:id/uptime', async (c) => {
           LEFT JOIN unknown_overlap o ON o.monitor_id = e.monitor_id
           WHERE e.start_at IS NOT NULL
         `,
-      )
-        .bind(requestedRangeStart, startPartialEnd, id),
+      ).bind(requestedRangeStart, startPartialEnd, id),
     );
 
     const fullDaysStart = startDay + 86400;
@@ -1795,8 +1802,7 @@ publicUiRoutes.get('/monitors/:id/uptime', async (c) => {
               AND day_start_at >= ?2
               AND day_start_at < ?3
           `,
-        )
-          .bind(id, fullDaysStart, fullDaysEnd),
+        ).bind(id, fullDaysStart, fullDaysEnd),
       );
     }
 
@@ -1818,8 +1824,7 @@ publicUiRoutes.get('/monitors/:id/uptime', async (c) => {
             FROM public_snapshots
             WHERE key = ?1
           `,
-        )
-          .bind(MONITOR_RUNTIME_SNAPSHOT_KEY, id),
+        ).bind(MONITOR_RUNTIME_SNAPSHOT_KEY, id),
       );
     }
   }
@@ -1827,7 +1832,10 @@ publicUiRoutes.get('/monitors/:id/uptime', async (c) => {
   const windowResults =
     windowBatchStatements.length === 0
       ? []
-      : await trace.timeAsync('window_queries', async () => await c.env.DB.batch(windowBatchStatements));
+      : await trace.timeAsync(
+          'window_queries',
+          async () => await c.env.DB.batch(windowBatchStatements),
+        );
 
   const monitor = takeBatchFirstRow<{
     id: number;
@@ -1842,7 +1850,8 @@ publicUiRoutes.get('/monitors/:id/uptime', async (c) => {
 
   const rangeStart = Math.max(requestedRangeStart, monitor.created_at);
   const firstCheckCandidate =
-    takeBatchFirstRow<{ checked_at: number }>(windowResults[windowIndexes.firstCheck])?.checked_at ?? null;
+    takeBatchFirstRow<{ checked_at: number }>(windowResults[windowIndexes.firstCheck])
+      ?.checked_at ?? null;
   const firstCheckAt =
     typeof firstCheckCandidate === 'number' && firstCheckCandidate >= monitor.created_at
       ? firstCheckCandidate
@@ -1959,17 +1968,22 @@ publicUiRoutes.get('/monitors/:id/uptime', async (c) => {
     if (runtimeEntry) {
       addUptimeTotals(totals, materializeMonitorRuntimeTotals(runtimeEntry, rangeEnd));
     } else if (endDay < rangeEnd) {
-      addUptimeTotals(totals, await trace.timeAsync('end_partial_fallback', async () =>
-        await computePartialUptimeTotals(
-          c.env.DB,
-          monitor.id,
-          monitor.interval_sec,
-          monitor.created_at,
-          monitor.last_checked_at,
-          endDay,
-          rangeEnd,
+      addUptimeTotals(
+        totals,
+        await trace.timeAsync(
+          'end_partial_fallback',
+          async () =>
+            await computePartialUptimeTotals(
+              c.env.DB,
+              monitor.id,
+              monitor.interval_sec,
+              monitor.created_at,
+              monitor.last_checked_at,
+              endDay,
+              rangeEnd,
+            ),
         ),
-      ));
+      );
     }
   }
 
@@ -1991,3 +2005,6 @@ publicUiRoutes.get('/monitors/:id/uptime', async (c) => {
   applyTraceToResponse({ res, trace, prefix: 'w' });
   return res;
 });
+
+// Build Hono's lazy matcher during isolate startup; this runs no handlers or I/O.
+publicUiRoutes.router.match('GET', '/homepage');

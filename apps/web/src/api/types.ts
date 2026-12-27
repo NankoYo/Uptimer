@@ -136,9 +136,15 @@ export interface StatusResponse {
     source: 'incident' | 'maintenance' | 'monitors';
     status: 'operational' | 'partial_outage' | 'major_outage' | 'maintenance' | 'unknown';
     title: string;
-    incident?: { id: number; title: string; status: IncidentStatus; impact: IncidentImpact } | null;
-    maintenance_window?: { id: number; title: string; starts_at: number; ends_at: number } | null;
-    down_ratio?: number;
+    incident?:
+      | { id: number; title: string; status: IncidentStatus; impact: IncidentImpact }
+      | null
+      | undefined;
+    maintenance_window?:
+      | { id: number; title: string; starts_at: number; ends_at: number }
+      | null
+      | undefined;
+    down_ratio?: number | null | undefined;
   };
   summary: {
     up: number;
@@ -457,7 +463,7 @@ export interface MonitorTestResult {
   };
 }
 
-export type NotificationChannelPreset = 'custom' | 'telegram';
+export type NotificationChannelPreset = 'custom' | 'telegram' | 'wpush';
 export type TelegramParseMode = 'Markdown' | 'MarkdownV2' | 'HTML';
 
 export interface CustomWebhookChannelConfig {
@@ -479,6 +485,7 @@ export interface CustomWebhookChannelConfig {
     | 'maintenance.ended'
     | 'test.ping'
   >;
+  monitor_ids?: number[];
   signing?: {
     enabled: boolean;
     secret_ref: string;
@@ -496,12 +503,32 @@ export interface TelegramChannelConfig {
   timeout_ms?: number;
   message_template?: string;
   enabled_events?: CustomWebhookChannelConfig['enabled_events'];
+  monitor_ids?: number[];
   parse_mode?: TelegramParseMode;
   disable_notification?: boolean;
   protect_content?: boolean;
 }
 
-export type WebhookChannelConfig = CustomWebhookChannelConfig | TelegramChannelConfig;
+export interface WpushChannelConfig {
+  preset: 'wpush';
+  monitor_ids?: number[];
+  api_key?: string;
+  api_key_secret_ref?: string;
+  api_key_configured?: boolean;
+  api_key_source?: 'stored' | 'secret_ref';
+  channel: string;
+  option?: string;
+  url?: string;
+  timeout_ms?: number;
+  title_template?: string;
+  message_template?: string;
+  enabled_events?: CustomWebhookChannelConfig['enabled_events'];
+}
+
+export type WebhookChannelConfig =
+  | CustomWebhookChannelConfig
+  | TelegramChannelConfig
+  | WpushChannelConfig;
 
 export interface NotificationChannel {
   id: number;

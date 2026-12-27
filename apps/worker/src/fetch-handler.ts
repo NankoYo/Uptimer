@@ -1,4 +1,6 @@
 import type { Env } from './env';
+import { getSiteCoordinator } from './coordinator-binding';
+import { hasValidAdminBearer } from './middleware/admin-token';
 import { AppError } from './middleware/errors';
 import type { Trace } from './observability/trace';
 
@@ -47,7 +49,9 @@ function stripAsciiControlChars(value: string): string {
 }
 
 function canonicalizeApiPathname(pathname: string): string {
-  const normalizedPathname = normalizeApiPathname(stripAsciiControlChars(decodeApiPathname(pathname)));
+  const normalizedPathname = normalizeApiPathname(
+    stripAsciiControlChars(decodeApiPathname(pathname)),
+  );
   try {
     return normalizeApiPathname(new URL(normalizedPathname, 'https://uptimer.invalid').pathname);
   } catch {
@@ -151,12 +155,6 @@ function methodNotAllowed(allowedMethods: string): Response {
   return res;
 }
 
-function readBearerToken(authHeader: string | null): string | null {
-  if (!authHeader) return null;
-  const match = authHeader.match(/^Bearer\s+(.+)$/i);
-  return match?.[1] ?? null;
-}
-
 function hasAuthorizationHeaderValue(req: Request): boolean {
   const value = req.headers.get('Authorization');
   return typeof value === 'string' && value.trim().length > 0;
@@ -168,9 +166,7 @@ function hasTraceTokenHeaderValue(req: Request): boolean {
 }
 
 function hasValidAdminToken(req: Request, env: Pick<Env, 'ADMIN_TOKEN'>): boolean {
-  const expected = env.ADMIN_TOKEN;
-  if (!expected) return false;
-  return readBearerToken(req.headers.get('authorization')) === expected;
+  return hasValidAdminBearer(req.headers.get('authorization'), env.ADMIN_TOKEN);
 }
 
 function appendAuthorizationVary(res: Response): Response {
@@ -203,16 +199,23 @@ function rewritePublicRequest(req: Request): Request {
 
 function isVersionedPublicApiPath(pathname: string): boolean {
   const normalizedPathname = canonicalHotPublicPathname(pathname);
-  return normalizedPathname === '/api/v1/public' || normalizedPathname.startsWith('/api/v1/public/');
+  return (
+    normalizedPathname === '/api/v1/public' || normalizedPathname.startsWith('/api/v1/public/')
+  );
 }
 
 function shouldBypassPublicSharedCaching(req: Request, env: Pick<Env, 'ADMIN_TOKEN'>): boolean {
-  return hasTraceTokenHeaderValue(req) || (hasAuthorizationHeaderValue(req) && !hasValidAdminToken(req, env));
+  return (
+    hasTraceTokenHeaderValue(req) ||
+    (hasAuthorizationHeaderValue(req) && !hasValidAdminToken(req, env))
+  );
 }
 
 function isGetOnlyPublicApiPath(pathname: string): boolean {
   const normalizedPathname = canonicalHotPublicPathname(pathname);
-  return normalizedPathname === '/api/v1/public' || normalizedPathname.startsWith('/api/v1/public/');
+  return (
+    normalizedPathname === '/api/v1/public' || normalizedPathname.startsWith('/api/v1/public/')
+  );
 }
 
 function isPublicUiPath(url: URL): boolean {
@@ -224,20 +227,27 @@ function isPublicUiPath(url: URL): boolean {
   if (/^\/api\/v1\/public\/monitors\/\d+\/day-context$/.test(pathname)) return true;
   if (/^\/api\/v1\/public\/monitors\/\d+\/outages$/.test(pathname)) return true;
   if (/^\/api\/v1\/public\/monitors\/\d+\/uptime$/.test(pathname)) return true;
-  return /^\/api\/v1\/public\/monitors\/\d+\/latency$/.test(pathname) && url.searchParams.has('format');
+  return (
+    /^\/api\/v1\/public\/monitors\/\d+\/latency$/.test(pathname) && url.searchParams.has('format')
+  );
 }
 
+// Simple API segments are already canonical in URL.pathname. Escapes, dot
+// segments, controls and repeated/trailing separators retain the full normalizer.
+function isCanonicalVersionedApiPathname(pathname: string): boolean {
+  return /^\/api\/v1(?:\/[A-Za-z0-9_-]+)+$/.test(pathname);
+}
 function canonicalHotPublicPathname(pathname: string): string {
-  return canonicalizeApiPathname(pathname);
+  return HOT_PUBLIC_CACHE_PATHS.has(pathname) || isCanonicalVersionedApiPathname(pathname)
+    ? pathname
+    : canonicalizeApiPathname(pathname);
 }
 
-const HOT_PUBLIC_CACHE_NAME = 'uptimer-public-hot-v1';
+const HOT_PUBLIC_CACHE_NAME = 'uptimer-public-hot-v2';
 const HOT_PUBLIC_ORIGIN_CACHE_KEY_PARAM = '__uptimer_origin_cache_key';
-const HOT_PUBLIC_STALE_CACHE_KEY_PARAM = '__uptimer_stale_cache_key';
 const HOT_PUBLIC_CACHED_AT_HEADER = 'X-Uptimer-Hot-Cached-At';
 const HOT_PUBLIC_ORIGINAL_CACHE_CONTROL_HEADER = 'X-Uptimer-Hot-Original-Cache-Control';
-const HOT_PUBLIC_STALE_MAX_AGE_SECONDS = 60;
-const HOT_PUBLIC_STALE_STORAGE_TTL_SECONDS = 120;
+const HOT_PUBLIC_CACHE_MAX_SECONDS = 15;
 const PUBLIC_STATIC_STALE_MAX_SECONDS = 10 * 60;
 const HOT_PUBLIC_CACHE_PATHS = new Set([
   '/api/v1/public/homepage',
@@ -271,70 +281,39 @@ function openHotPublicCache(): Promise<Cache> | null {
   return opened;
 }
 
-function buildHotPublicCacheKey(
-  req: Request,
-  origin: string | null,
-  variant: 'fresh' | 'stale' = 'fresh',
-): Request {
+function buildHotPublicCacheKey(req: Request, origin: string | null): Request {
+  if (!origin) return new Request(req.url, { method: 'GET' });
   const url = new URL(req.url);
   if (origin) {
     url.searchParams.set(HOT_PUBLIC_ORIGIN_CACHE_KEY_PARAM, origin);
   }
-  if (variant === 'stale') {
-    url.searchParams.set(HOT_PUBLIC_STALE_CACHE_KEY_PARAM, '1');
-  }
   return new Request(url.toString(), { method: 'GET' });
 }
 
-function stripHotPublicCacheInternalHeaders(res: Response): Response {
-  if (
-    !res.headers.has(HOT_PUBLIC_CACHED_AT_HEADER) &&
-    !res.headers.has(HOT_PUBLIC_ORIGINAL_CACHE_CONTROL_HEADER)
-  ) {
-    return res;
-  }
-  const out = new Response(res.body, res);
-  const originalCacheControl = out.headers.get(HOT_PUBLIC_ORIGINAL_CACHE_CONTROL_HEADER);
-  out.headers.delete(HOT_PUBLIC_CACHED_AT_HEADER);
-  out.headers.delete(HOT_PUBLIC_ORIGINAL_CACHE_CONTROL_HEADER);
-  if (originalCacheControl) {
-    out.headers.set('Cache-Control', originalCacheControl);
-  }
-  return out;
-}
-
-function toHotPublicStaleResponse(res: Response): Response | null {
-  const cachedAtRaw = res.headers.get(HOT_PUBLIC_CACHED_AT_HEADER);
-  const cachedAt = cachedAtRaw ? Number.parseInt(cachedAtRaw, 10) : NaN;
-  if (!Number.isFinite(cachedAt)) {
-    return null;
-  }
-  const now = Math.floor(Date.now() / 1000);
-  if (now - cachedAt > HOT_PUBLIC_STALE_MAX_AGE_SECONDS) {
-    return null;
-  }
-
-  const out = new Response(res.body, res);
-  out.headers.delete(HOT_PUBLIC_CACHED_AT_HEADER);
-  out.headers.set('Cache-Control', 'public, max-age=0, stale-while-revalidate=30, stale-if-error=30');
-  return out;
+function cacheLifetime(res: Response): number {
+  const policy = res.headers.get('Cache-Control') ?? '';
+  const shared = /(?:^|,\s*)s-maxage=(\d+)/i.exec(policy);
+  const browser = /(?:^|,\s*)max-age=(\d+)/i.exec(policy);
+  return Math.min(HOT_PUBLIC_CACHE_MAX_SECONDS, Number(shared?.[1] ?? browser?.[1] ?? 0));
 }
 
 async function matchHotPublicCache(req: Request, origin: string | null): Promise<Response | null> {
   const cachePromise = openHotPublicCache();
-  if (!cachePromise) {
-    return null;
-  }
-
+  if (!cachePromise) return null;
   try {
     const cache = await cachePromise;
-    const fresh = await cache.match(buildHotPublicCacheKey(req, origin));
-    if (fresh) {
-      return stripHotPublicCacheInternalHeaders(fresh);
-    }
-
-    const stale = await cache.match(buildHotPublicCacheKey(req, origin, 'stale'));
-    return stale ? toHotPublicStaleResponse(stale) : null;
+    const cached = await cache.match(buildHotPublicCacheKey(req, origin));
+    if (!cached) return null;
+    const cachedAt = Number(cached.headers.get(HOT_PUBLIC_CACHED_AT_HEADER));
+    if (!cachedAt) return null;
+    const elapsed = Math.max(0, Math.floor(Date.now() / 1000) - cachedAt);
+    const remaining = cacheLifetime(cached) - elapsed;
+    if (remaining <= 0) return null;
+    const out = new Response(cached.body, cached);
+    out.headers.delete(HOT_PUBLIC_CACHED_AT_HEADER);
+    out.headers.delete(HOT_PUBLIC_ORIGINAL_CACHE_CONTROL_HEADER);
+    out.headers.set('Cache-Control', `public, max-age=0, s-maxage=${remaining}, must-revalidate`);
+    return out;
   } catch (err) {
     console.warn('public hot cache: match failed', err);
     return null;
@@ -347,39 +326,21 @@ function putHotPublicCache(
   origin: string | null,
   res: Response,
 ): void {
-  if (res.status !== 200) {
-    return;
-  }
-  const cacheControl = res.headers.get('Cache-Control') ?? '';
-  if (/(?:^|,\s*)(?:private|no-(?:store|cache))(?:\s*(?:=|,|$))/i.test(cacheControl)) {
-    return;
-  }
-
+  if (res.status !== 200) return;
+  const policy = res.headers.get('Cache-Control') ?? '';
+  if (/(?:^|,\s*)(?:private|no-(?:store|cache))(?:\s*(?:=|,|$))/i.test(policy)) return;
+  const lifetime = cacheLifetime(res);
+  // An expired snapshot may be useful during an outage but must not gain a new TTL.
+  if (lifetime <= 0) return;
   const cachePromise = openHotPublicCache();
-  if (!cachePromise) {
-    return;
-  }
-
-  const freshCacheKey = buildHotPublicCacheKey(req, origin);
-  const staleCacheKey = buildHotPublicCacheKey(req, origin, 'stale');
-  const freshResponse = new Response(res.clone().body, res);
-  freshResponse.headers.set(HOT_PUBLIC_ORIGINAL_CACHE_CONTROL_HEADER, cacheControl);
-  freshResponse.headers.set('Cache-Control', `public, max-age=${HOT_PUBLIC_STALE_MAX_AGE_SECONDS}`);
-  const staleResponse = new Response(res.clone().body, res);
-  staleResponse.headers.set(HOT_PUBLIC_CACHED_AT_HEADER, String(Math.floor(Date.now() / 1000)));
-  staleResponse.headers.set('Cache-Control', `public, max-age=${HOT_PUBLIC_STALE_STORAGE_TTL_SECONDS}`);
-
+  if (!cachePromise) return;
+  const stored = new Response(res.clone().body, res);
+  stored.headers.set(HOT_PUBLIC_CACHED_AT_HEADER, String(Math.floor(Date.now() / 1000)));
+  stored.headers.set('Cache-Control', `public, max-age=${lifetime}`);
   ctx.waitUntil(
     cachePromise
-      .then(async (cache) => {
-        await Promise.all([
-          cache.put(freshCacheKey, freshResponse),
-          cache.put(staleCacheKey, staleResponse),
-        ]);
-      })
-      .catch((err) => {
-        console.warn('public hot cache: put failed', err);
-      }),
+      .then((cache) => cache.put(buildHotPublicCacheKey(req, origin), stored))
+      .catch((err) => console.warn('public hot cache: put failed', err)),
   );
 }
 
@@ -421,9 +382,8 @@ async function handlePublicHomepageArtifact(req: Request, env: Env): Promise<Res
   }
 
   const snapshot = trace
-    ? await trace.timeAsync(
-        'homepage_artifact_read',
-        () => readHomepageSnapshotArtifactJson(env.DB, now),
+    ? await trace.timeAsync('homepage_artifact_read', () =>
+        readHomepageSnapshotArtifactJson(env.DB, now),
       )
     : await readHomepageSnapshotArtifactJson(env.DB, now);
   if (snapshot) {
@@ -443,9 +403,8 @@ async function handlePublicHomepageArtifact(req: Request, env: Env): Promise<Res
   }
 
   const stale = trace
-    ? await trace.timeAsync(
-        'homepage_artifact_stale_read',
-        () => readStaleHomepageSnapshotArtifactJson(env.DB, now),
+    ? await trace.timeAsync('homepage_artifact_stale_read', () =>
+        readStaleHomepageSnapshotArtifactJson(env.DB, now),
       )
     : await readStaleHomepageSnapshotArtifactJson(env.DB, now);
   if (stale) {
@@ -453,7 +412,7 @@ async function handlePublicHomepageArtifact(req: Request, env: Env): Promise<Res
       status: 200,
       headers: { 'Content-Type': 'application/json; charset=utf-8' },
     });
-    applyHomepageCacheHeaders(res, Math.min(60, stale.age));
+    applyHomepageCacheHeaders(res, stale.age);
     if (trace) {
       trace.setLabel('path', 'stale');
       trace.setLabel('age', stale.age);
@@ -467,12 +426,13 @@ async function handlePublicHomepageArtifact(req: Request, env: Env): Promise<Res
   throw new AppError(503, 'UNAVAILABLE', 'Homepage artifact unavailable');
 }
 
-async function handlePublicHomepage(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-  const {
-    applyHomepageCacheHeaders,
-    readHomepageSnapshotJson,
-    readHomepageSnapshotJsonAnyAge,
-  } = await import('./snapshots/public-homepage-read');
+async function handlePublicHomepage(
+  req: Request,
+  env: Env,
+  ctx: ExecutionContext,
+): Promise<Response> {
+  const { applyHomepageCacheHeaders, readHomepageSnapshotJson, readHomepageSnapshotJsonAnyAge } =
+    await import('./snapshots/public-homepage-read');
   const now = Math.floor(Date.now() / 1000);
   const trace = await resolveTrace(req, env);
   if (trace) {
@@ -480,17 +440,14 @@ async function handlePublicHomepage(req: Request, env: Env, ctx: ExecutionContex
   }
 
   const snapshot = trace
-    ? await trace.timeAsync(
-        'homepage_snapshot_read',
-        () => readHomepageSnapshotJson(env.DB, now),
-      )
+    ? await trace.timeAsync('homepage_snapshot_read', () => readHomepageSnapshotJson(env.DB, now))
     : await readHomepageSnapshotJson(env.DB, now);
   if (snapshot) {
     const res = new Response(snapshot.bodyJson, {
       status: 200,
       headers: { 'Content-Type': 'application/json; charset=utf-8' },
     });
-    applyHomepageCacheHeaders(res, Math.min(60, snapshot.age));
+    applyHomepageCacheHeaders(res, snapshot.age);
     if (trace) {
       trace.setLabel('path', 'snapshot');
       trace.setLabel('age', snapshot.age);
@@ -501,9 +458,8 @@ async function handlePublicHomepage(req: Request, env: Env, ctx: ExecutionContex
   }
 
   const stale = trace
-    ? await trace.timeAsync(
-        'homepage_snapshot_stale_read',
-        () => readHomepageSnapshotJsonAnyAge(env.DB, now, PUBLIC_STATIC_STALE_MAX_SECONDS),
+    ? await trace.timeAsync('homepage_snapshot_stale_read', () =>
+        readHomepageSnapshotJsonAnyAge(env.DB, now, PUBLIC_STATIC_STALE_MAX_SECONDS),
       )
     : await readHomepageSnapshotJsonAnyAge(env.DB, now, PUBLIC_STATIC_STALE_MAX_SECONDS);
   if (stale) {
@@ -511,7 +467,7 @@ async function handlePublicHomepage(req: Request, env: Env, ctx: ExecutionContex
       status: 200,
       headers: { 'Content-Type': 'application/json; charset=utf-8' },
     });
-    applyHomepageCacheHeaders(res, Math.min(60, stale.age));
+    applyHomepageCacheHeaders(res, stale.age);
     if (trace) {
       trace.setLabel('path', 'stale_snapshot');
       trace.setLabel('age', stale.age);
@@ -525,7 +481,11 @@ async function handlePublicHomepage(req: Request, env: Env, ctx: ExecutionContex
   return publicRoutes.fetch(rewritePublicRequest(req), env, ctx);
 }
 
-async function handlePublicStatus(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+async function handlePublicStatus(
+  req: Request,
+  env: Env,
+  ctx: ExecutionContext,
+): Promise<Response> {
   const { applyStatusCacheHeaders, readStaleStatusSnapshotJson } =
     await import('./snapshots/public-status-read');
   const now = Math.floor(Date.now() / 1000);
@@ -545,9 +505,8 @@ async function handlePublicStatus(req: Request, env: Env, ctx: ExecutionContext)
   if (includeHiddenMonitors) {
     const { computePublicStatusPayload } = await import('./public/status');
     const payload = trace
-      ? await trace.timeAsync(
-          'status_compute',
-          () => computePublicStatusPayload(env.DB, now, { includeHiddenMonitors: true }),
+      ? await trace.timeAsync('status_compute', () =>
+          computePublicStatusPayload(env.DB, now, { includeHiddenMonitors: true }),
         )
       : await computePublicStatusPayload(env.DB, now, { includeHiddenMonitors: true });
 
@@ -566,9 +525,8 @@ async function handlePublicStatus(req: Request, env: Env, ctx: ExecutionContext)
   }
 
   const snapshot = trace
-    ? await trace.timeAsync(
-        'status_snapshot_read',
-        () => readStaleStatusSnapshotJson(env.DB, now, PUBLIC_STATIC_STALE_MAX_SECONDS),
+    ? await trace.timeAsync('status_snapshot_read', () =>
+        readStaleStatusSnapshotJson(env.DB, now, PUBLIC_STATIC_STALE_MAX_SECONDS),
       )
     : await readStaleStatusSnapshotJson(env.DB, now, PUBLIC_STATIC_STALE_MAX_SECONDS);
   if (snapshot) {
@@ -591,10 +549,7 @@ async function handlePublicStatus(req: Request, env: Env, ctx: ExecutionContext)
     }
     if (trace) {
       const snapshotPath = snapshot.age > 60 ? 'stale_snapshot' : 'snapshot';
-      trace.setLabel(
-        'path',
-        shouldBypassSharedCaching ? `${snapshotPath}_private` : snapshotPath,
-      );
+      trace.setLabel('path', shouldBypassSharedCaching ? `${snapshotPath}_private` : snapshotPath);
       trace.setLabel('age', snapshot.age);
       trace.finish('total');
       await applyTrace(res, trace, 'w');
@@ -608,10 +563,7 @@ async function handlePublicStatus(req: Request, env: Env, ctx: ExecutionContext)
       import('./snapshots/public-status'),
     ]);
     const payload = trace
-      ? await trace.timeAsync(
-          'status_compute',
-          () => computePublicStatusPayload(env.DB, now),
-        )
+      ? await trace.timeAsync('status_compute', () => computePublicStatusPayload(env.DB, now))
       : await computePublicStatusPayload(env.DB, now);
 
     const res = shouldBypassSharedCaching
@@ -648,20 +600,19 @@ async function handlePublicStatus(req: Request, env: Env, ctx: ExecutionContext)
     console.warn('public status: compute failed', err);
 
     const stale = trace
-      ? await trace.timeAsync(
-          'status_snapshot_stale_read',
-          () => readStaleStatusSnapshotJson(env.DB, now, 10 * 60),
+      ? await trace.timeAsync('status_snapshot_stale_read', () =>
+          readStaleStatusSnapshotJson(env.DB, now, 10 * 60),
         )
       : await readStaleStatusSnapshotJson(env.DB, now, 10 * 60);
     if (stale) {
       const res = shouldBypassSharedCaching
-      ? applyPrivateNoStore(
-          new Response(stale.bodyJson, {
-            status: 200,
-            headers: { 'Content-Type': 'application/json; charset=utf-8' },
-          }),
-          req,
-        )
+        ? applyPrivateNoStore(
+            new Response(stale.bodyJson, {
+              status: 200,
+              headers: { 'Content-Type': 'application/json; charset=utf-8' },
+            }),
+            req,
+          )
         : appendAuthorizationVary(
             new Response(stale.bodyJson, {
               status: 200,
@@ -684,25 +635,49 @@ async function handlePublicStatus(req: Request, env: Env, ctx: ExecutionContext)
   }
 }
 
-export async function handleFetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-  const originalUrl = new URL(request.url);
-  const normalizedRequest = normalizeApiRequestPath(request);
-  const url = new URL(normalizedRequest.url);
+export async function handleFetch(
+  request: Request,
+  env: Env,
+  ctx: ExecutionContext,
+  parsedUrl?: URL,
+): Promise<Response> {
+  const originalUrl = parsedUrl ?? new URL(request.url);
+  // URL already supplies a canonical pathname for these exact endpoints.
+  // Encoded, repeated-slash and legacy paths still use the full normalizer.
+  const exactHotPath = HOT_PUBLIC_CACHE_PATHS.has(originalUrl.pathname);
+  const exactApiPath = exactHotPath || isCanonicalVersionedApiPathname(originalUrl.pathname);
+  const normalizedRequest = exactApiPath ? request : normalizeApiRequestPath(request);
+  const url = exactApiPath ? originalUrl : new URL(normalizedRequest.url);
   const origin = normalizedRequest.headers.get('Origin');
-  const hotPathname = canonicalHotPublicPathname(url.pathname);
-  const resolvedApiPath = resolveVersionedApiPathname(originalUrl.pathname);
+  const hotPathname = exactApiPath ? url.pathname : canonicalHotPublicPathname(url.pathname);
+  const resolvedApiPath = exactApiPath
+    ? { normalizedPathname: url.pathname, versionedPathname: url.pathname }
+    : resolveVersionedApiPathname(originalUrl.pathname);
   const fastMethodPathname = resolvedApiPath?.versionedPathname ?? url.pathname;
-  const fastGetOnlyPath = isGetOnlyPublicApiPath(fastMethodPathname);
-  const corsAllowedMethods = allowedMethodsForApiPath(fastMethodPathname);
+  const fastGetOnlyPath = exactHotPath || isGetOnlyPublicApiPath(fastMethodPathname);
+  const corsAllowedMethods = exactHotPath
+    ? 'GET, OPTIONS'
+    : allowedMethodsForApiPath(fastMethodPathname);
   const bypassPublicSharedCache = shouldBypassPublicSharedCaching(normalizedRequest, env);
   const shouldPrivatizePublicError =
     bypassPublicSharedCache && isVersionedPublicApiPath(fastMethodPathname);
+  const requestCacheControl = normalizedRequest.headers.get('Cache-Control') ?? '';
+  const noStoreRequested = /(?:^|,)\s*no-store(?:\s*(?:,|$))/i.test(requestCacheControl);
+  const revalidationRequested =
+    noStoreRequested ||
+    /(?:^|,)\s*(?:no-cache|max-age\s*=\s*0)(?:\s*(?:,|$))/i.test(requestCacheControl);
+  const compactLatencyPath =
+    !normalizedRequest.headers.has('X-Uptimer-Trace') &&
+    url.searchParams.has('format') &&
+    /^\/api\/v1\/public\/monitors\/[^/]+\/latency$/.test(hotPathname);
   const canUseHotPublicCache =
     normalizedRequest.method === 'GET' &&
+    !revalidationRequested &&
+    !hasAuthorizationHeaderValue(normalizedRequest) &&
     !bypassPublicSharedCache &&
-    isHotPublicCachePath(hotPathname);
+    (exactHotPath || compactLatencyPath || isHotPublicCachePath(hotPathname));
 
-  if (canUseHotPublicCache) {
+  if (canUseHotPublicCache && !revalidationRequested) {
     const cached = await matchHotPublicCache(normalizedRequest, origin);
     if (cached) {
       return cached;
@@ -737,6 +712,22 @@ export async function handleFetch(request: Request, env: Env, ctx: ExecutionCont
   }
 
   try {
+    // All dynamic API work shares the site's coordinator CPU budget. Keep
+    // redirects, method/CORS handling and edge-cache hits at the public edge.
+    const coordinator = /^\/api\/v1\/(public|admin)(?:\/|$)/.test(hotPathname)
+      ? getSiteCoordinator(env)
+      : undefined;
+    if (coordinator) {
+      try {
+        const response = await coordinator.fetch(normalizedRequest);
+        if (canUseHotPublicCache) putHotPublicCache(ctx, normalizedRequest, origin, response);
+        return response;
+      } catch (error) {
+        if (normalizedRequest.method !== 'GET' && normalizedRequest.method !== 'HEAD')
+          throw new AppError(503, 'UNAVAILABLE', 'Coordinator unavailable');
+        console.warn('public coordinator read failed; reading D1', error);
+      }
+    }
     if (hotPathname === '/api/v1/public/homepage-artifact') {
       const routeRes = await handlePublicHomepageArtifact(normalizedRequest, env);
       const res = bypassPublicSharedCache
@@ -767,6 +758,24 @@ export async function handleFetch(request: Request, env: Env, ctx: ExecutionCont
       }
       return response;
     }
+    if (compactLatencyPath) {
+      const { compactLatencyResponse } = await import('./routes/public-ui');
+      const routeRes = await compactLatencyResponse({
+        db: env.DB,
+        monitorId: hotPathname.split('/')[5],
+        range: url.searchParams.get('range') ?? undefined,
+        format: url.searchParams.get('format'),
+        includeHiddenMonitors: hasValidAdminToken(normalizedRequest, env),
+      });
+      if (!routeRes.headers.has('Cache-Control'))
+        routeRes.headers.set('Cache-Control', 'public, max-age=0, s-maxage=15, must-revalidate');
+      const res = bypassPublicSharedCache
+        ? applyPrivateNoStore(routeRes, normalizedRequest)
+        : routeRes;
+      const response = applyCorsHeaders(res, origin, 'GET, OPTIONS');
+      if (canUseHotPublicCache) putHotPublicCache(ctx, normalizedRequest, origin, response);
+      return response;
+    }
     if (hotPathname === '/api/v1/public/analytics/uptime') {
       const { publicUiAnalyticsRoutes } = await import('./routes/public-ui-analytics');
       const routeRes = await publicUiAnalyticsRoutes.fetch(
@@ -781,7 +790,11 @@ export async function handleFetch(request: Request, env: Env, ctx: ExecutionCont
     }
     if (normalizedRequest.method === 'GET' && isPublicUiPath(url)) {
       const { publicUiRoutes } = await import('./routes/public-ui');
-      const routeRes = await publicUiRoutes.fetch(rewritePublicRequest(normalizedRequest), env, ctx);
+      const routeRes = await publicUiRoutes.fetch(
+        rewritePublicRequest(normalizedRequest),
+        env,
+        ctx,
+      );
       const res = shouldBypassPublicSharedCaching(normalizedRequest, env)
         ? applyPrivateNoStore(routeRes, normalizedRequest)
         : routeRes;
