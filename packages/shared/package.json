@@ -16,6 +16,6 @@
     "./public-status-stored": "./src/public-status-stored.ts"
   },
   "dependencies": {
-    "zod": "3.25.76"
+    "zod": "4.6.6"
   }
 }
