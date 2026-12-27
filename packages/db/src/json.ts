@@ -141,6 +141,12 @@ export const webhookSigningSchema = z.object({
   secret_ref: z.string().min(1),
 });
 
+export const notificationMonitorIdsSchema = z
+  .array(z.number().int().positive().safe())
+  .max(200)
+  .transform((ids) => [...new Set(ids)])
+  .optional();
+
 const notificationChannelTimeoutMsSchema = z.number().int().min(1).max(60000).optional();
 const notificationMessageTemplateSchema = z.string().min(1).max(10_000).optional();
 
@@ -185,6 +191,7 @@ export const customWebhookChannelConfigSchema = z
 
     // If omitted, the channel receives all events.
     enabled_events: z.array(notificationEventTypeSchema).min(1).optional(),
+    monitor_ids: notificationMonitorIdsSchema,
 
     signing: webhookSigningSchema.optional(),
   })
@@ -244,6 +251,7 @@ export const telegramChannelConfigSchema = z
 
     // If omitted, the channel receives all events.
     enabled_events: z.array(notificationEventTypeSchema).min(1).optional(),
+    monitor_ids: notificationMonitorIdsSchema,
 
     parse_mode: z.enum(['Markdown', 'MarkdownV2', 'HTML']).optional(),
     disable_notification: z.boolean().optional(),
@@ -265,8 +273,59 @@ export const telegramChannelConfigSchema = z
   });
 export type TelegramChannelConfig = z.infer<typeof telegramChannelConfigSchema>;
 
+export const wpushSecretRefSchema = workerSecretRefSchema.regex(
+  /^UPTIMER_WPUSH_API_KEY(?:_[A-Z0-9_]+)?$/,
+  'Use UPTIMER_WPUSH_API_KEY or a dedicated suffix such as UPTIMER_WPUSH_API_KEY_OPS',
+);
+
+export const wpushChannelBaseSchema = z.object({
+  preset: z.literal('wpush'),
+  api_key_secret_ref: wpushSecretRefSchema.optional(),
+  channel: z
+    .string()
+    .trim()
+    .min(1)
+    .max(256)
+    .transform((value) =>
+      value
+        .split(',')
+        .map((item) => item.trim())
+        .join(','),
+    )
+    .pipe(z.string().regex(/^[a-zA-Z0-9_-]+(?:,[a-zA-Z0-9_-]+)*$/, 'Invalid WPush channel list'))
+    .default('wechat'),
+  option: z.string().trim().min(1).max(32).optional(),
+  url: webhookUrlSchema.optional(),
+  timeout_ms: notificationChannelTimeoutMsSchema,
+  title_template: z.string().min(1).max(255).optional(),
+  message_template: notificationMessageTemplateSchema,
+  enabled_events: z.array(notificationEventTypeSchema).min(1).optional(),
+  monitor_ids: notificationMonitorIdsSchema,
+});
+
+export const wpushChannelConfigSchema = wpushChannelBaseSchema
+  .extend({
+    api_key_encrypted: z.string().min(1).max(8192).optional(),
+  })
+  .superRefine((val, ctx) => {
+    const hasEncryptedKey =
+      typeof val.api_key_encrypted === 'string' && val.api_key_encrypted.trim().length > 0;
+    const hasSecretRef =
+      typeof val.api_key_secret_ref === 'string' && val.api_key_secret_ref.trim().length > 0;
+
+    if (hasEncryptedKey === hasSecretRef) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['api_key_encrypted'],
+        message: 'provide exactly one of api_key_encrypted or api_key_secret_ref',
+      });
+    }
+  });
+export type WpushChannelConfig = z.infer<typeof wpushChannelConfigSchema>;
+
 export const webhookChannelConfigSchema = z.union([
   customWebhookChannelConfigSchema,
   telegramChannelConfigSchema,
+  wpushChannelConfigSchema,
 ]);
 export type WebhookChannelConfig = z.infer<typeof webhookChannelConfigSchema>;

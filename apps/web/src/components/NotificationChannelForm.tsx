@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useId, useMemo, useState } from 'react';
 import type {
   CreateNotificationChannelInput,
   CustomWebhookChannelConfig,
@@ -6,6 +6,7 @@ import type {
   NotificationChannelPreset,
   TelegramChannelConfig,
   TelegramParseMode,
+  WpushChannelConfig,
   WebhookChannelConfig,
 } from '../api/types';
 import { useI18n } from '../app/I18nContext';
@@ -25,6 +26,7 @@ interface NotificationChannelFormProps {
   onCancel: () => void;
   isLoading?: boolean;
   error?: string | undefined;
+  monitors: Array<{ id: number; name: string }> | undefined;
 }
 
 const inputClass = INPUT_CLASS;
@@ -36,7 +38,7 @@ type NotificationEventType = NonNullable<WebhookChannelConfig['enabled_events']>
 type WebhookMethod = NonNullable<CustomWebhookChannelConfig['method']>;
 type WebhookPayloadType = NonNullable<CustomWebhookChannelConfig['payload_type']>;
 type TelegramParseModeInput = '' | TelegramParseMode;
-type TelegramTokenMode = 'token' | 'secret_ref';
+type SecretMode = 'token' | 'secret_ref';
 
 function safeJsonStringify(value: unknown): string {
   try {
@@ -50,6 +52,9 @@ function isTelegramConfig(
   config: WebhookChannelConfig | undefined,
 ): config is TelegramChannelConfig {
   return config?.preset === 'telegram';
+}
+function isWpushConfig(config: WebhookChannelConfig | undefined): config is WpushChannelConfig {
+  return config?.preset === 'wpush';
 }
 
 function hasAdvancedTelegramConfig(config: TelegramChannelConfig | undefined): boolean {
@@ -69,7 +74,9 @@ function hasAdvancedTelegramConfig(config: TelegramChannelConfig | undefined): b
 }
 
 function toPreset(value: string): NotificationChannelPreset {
-  return value === 'telegram' ? 'telegram' : 'custom';
+  if (value === 'telegram') return 'telegram';
+  if (value === 'wpush') return 'wpush';
+  return 'custom';
 }
 
 function toMethod(value: string): WebhookMethod {
@@ -114,20 +121,27 @@ export function NotificationChannelForm({
   onCancel,
   isLoading,
   error,
+  monitors,
 }: NotificationChannelFormProps) {
   const { t } = useI18n();
   const initialConfig = channel?.config_json;
   const initialIsTelegram = isTelegramConfig(initialConfig);
-  const customConfig = initialIsTelegram
-    ? undefined
-    : (initialConfig as CustomWebhookChannelConfig | undefined);
+  const initialIsWpush = isWpushConfig(initialConfig);
+  const customConfig =
+    initialIsTelegram || initialIsWpush
+      ? undefined
+      : (initialConfig as CustomWebhookChannelConfig | undefined);
   const telegramConfig = initialIsTelegram
     ? (initialConfig as TelegramChannelConfig | undefined)
     : undefined;
+  const wpushConfig = initialIsWpush
+    ? (initialConfig as WpushChannelConfig | undefined)
+    : undefined;
 
+  const fieldId = useId();
   const [name, setName] = useState(channel?.name ?? '');
   const [preset, setPreset] = useState<NotificationChannelPreset>(
-    initialIsTelegram ? 'telegram' : 'custom',
+    initialIsTelegram ? 'telegram' : initialIsWpush ? 'wpush' : 'custom',
   );
   const [url, setUrl] = useState(customConfig?.url ?? '');
   const [method, setMethod] = useState<WebhookMethod>(customConfig?.method ?? 'POST');
@@ -149,6 +163,9 @@ export function NotificationChannelForm({
   const [enabledEvents, setEnabledEvents] = useState<NotificationEventType[]>(
     initialConfig?.enabled_events ?? [],
   );
+  const [selectedMonitorIds, setSelectedMonitorIds] = useState<number[]>(
+    initialConfig?.monitor_ids ?? [],
+  );
 
   const [signingEnabled, setSigningEnabled] = useState<boolean>(
     customConfig?.signing?.enabled ?? false,
@@ -160,7 +177,7 @@ export function NotificationChannelForm({
   const [showAdvancedTelegram, setShowAdvancedTelegram] = useState<boolean>(() =>
     hasAdvancedTelegramConfig(telegramConfig),
   );
-  const [telegramTokenMode, setTelegramTokenMode] = useState<TelegramTokenMode>(
+  const [telegramTokenMode, setTelegramTokenMode] = useState<SecretMode>(
     telegramConfig?.bot_token_source === 'secret_ref' || telegramConfig?.bot_token_secret_ref
       ? 'secret_ref'
       : 'token',
@@ -182,9 +199,34 @@ export function NotificationChannelForm({
   const [telegramProtectContent, setTelegramProtectContent] = useState<boolean>(
     telegramConfig?.protect_content ?? false,
   );
+  const [showAdvancedWpush, setShowAdvancedWpush] = useState<boolean>(() =>
+    Boolean(
+      wpushConfig?.api_key_source === 'secret_ref' ||
+      wpushConfig?.api_key_secret_ref ||
+      wpushConfig?.option ||
+      wpushConfig?.url ||
+      wpushConfig?.timeout_ms !== undefined ||
+      wpushConfig?.title_template ||
+      wpushConfig?.message_template ||
+      (wpushConfig?.enabled_events && wpushConfig.enabled_events.length > 0),
+    ),
+  );
+  const [wpushTokenMode, setWpushTokenMode] = useState<SecretMode>(
+    wpushConfig?.api_key_source === 'secret_ref' || wpushConfig?.api_key_secret_ref
+      ? 'secret_ref'
+      : 'token',
+  );
+  const [wpushApiKey, setWpushApiKey] = useState('');
+  const [wpushApiKeySecretRef, setWpushApiKeySecretRef] = useState(
+    wpushConfig?.api_key_secret_ref ?? 'UPTIMER_WPUSH_API_KEY',
+  );
+  const [wpushChannel, setWpushChannel] = useState(wpushConfig?.channel ?? 'wechat');
+  const [wpushOption, setWpushOption] = useState(wpushConfig?.option ?? '');
+  const [wpushUrl, setWpushUrl] = useState(wpushConfig?.url ?? '');
+  const [wpushTitleTemplate, setWpushTitleTemplate] = useState(wpushConfig?.title_template ?? '');
 
   const headersParse = useMemo(() => {
-    if (preset === 'telegram') return { ok: true as const, value: {} as Record<string, string> };
+    if (preset !== 'custom') return { ok: true as const, value: {} as Record<string, string> };
 
     const trimmed = headersJson.trim();
     if (!trimmed) return { ok: true as const, value: {} as Record<string, string> };
@@ -216,7 +258,7 @@ export function NotificationChannelForm({
   }, [headersJson, preset, t]);
 
   const payloadTemplateParse = useMemo(() => {
-    if (preset === 'telegram') {
+    if (preset !== 'custom') {
       return { ok: true as const, value: undefined as unknown };
     }
 
@@ -245,14 +287,33 @@ export function NotificationChannelForm({
   const telegramHasUsableToken = telegramUsesSecretRef
     ? telegramBotTokenSecretRef.trim().length > 0
     : telegramBotToken.trim().length > 0 || Boolean(channel && telegramHasStoredToken);
+  const monitorOptions = monitors ?? [];
+  const availableIds = new Set(monitorOptions.map((monitor) => monitor.id));
+  const missingIds = selectedMonitorIds.filter((id) => !availableIds.has(id));
+  const wpushHasStoredKey =
+    wpushConfig?.api_key_source === 'stored' && wpushConfig.api_key_configured;
+  const wpushUsesSecretRef = wpushTokenMode === 'secret_ref';
+  const wpushHasUsableKey = wpushUsesSecretRef
+    ? wpushApiKeySecretRef.trim().length > 0
+    : wpushApiKey.trim().length > 0 || Boolean(channel && wpushHasStoredKey);
   const canSubmit =
+    monitors !== undefined &&
+    missingIds.length === 0 &&
     headersParse.ok &&
     payloadTemplateParse.ok &&
-    (preset !== 'telegram' || (telegramChatId.trim().length > 0 && telegramHasUsableToken));
+    (preset !== 'telegram' || (telegramChatId.trim().length > 0 && telegramHasUsableToken)) &&
+    (preset !== 'wpush' || (wpushChannel.trim().length > 0 && wpushHasUsableKey));
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!canSubmit) return;
+
+    const submit = (config: WebhookChannelConfig) =>
+      onSubmit({
+        name,
+        type: 'webhook',
+        config_json: { ...config, monitor_ids: selectedMonitorIds },
+      });
 
     if (preset === 'telegram') {
       const config: TelegramChannelConfig = {
@@ -291,8 +352,29 @@ export function NotificationChannelForm({
           config.protect_content = true;
         }
       }
+      submit(config);
+      return;
+    }
 
-      onSubmit({ name, type: 'webhook', config_json: config });
+    if (preset === 'wpush') {
+      const config: WpushChannelConfig = {
+        preset: 'wpush',
+        channel: wpushChannel.trim() || 'wechat',
+      };
+
+      if (wpushUsesSecretRef) {
+        config.api_key_secret_ref = wpushApiKeySecretRef.trim();
+      } else if (wpushApiKey.trim()) {
+        config.api_key = wpushApiKey.trim();
+      }
+
+      if (wpushOption.trim()) config.option = wpushOption.trim();
+      if (wpushUrl.trim()) config.url = wpushUrl.trim();
+      if (timeoutMs) config.timeout_ms = timeoutMs;
+      if (wpushTitleTemplate.trim()) config.title_template = wpushTitleTemplate.trim();
+      if (messageTemplate.trim()) config.message_template = messageTemplate;
+      if (enabledEvents.length > 0) config.enabled_events = enabledEvents;
+      submit(config);
       return;
     }
 
@@ -324,7 +406,7 @@ export function NotificationChannelForm({
       config.signing = { enabled: true, secret_ref: signingSecretRef };
     }
 
-    onSubmit({ name, type: 'webhook', config_json: config });
+    submit(config);
   };
 
   const toggleEnabledEvent = (ev: NotificationEventType) => {
@@ -334,7 +416,7 @@ export function NotificationChannelForm({
   const handlePresetChange = (next: NotificationChannelPreset) => {
     setPreset(next);
     if (!channel && !name.trim()) {
-      setName(next === 'telegram' ? 'Telegram' : 'Webhook');
+      setName(next === 'telegram' ? 'Telegram' : next === 'wpush' ? 'WPush' : 'Webhook');
     }
   };
 
@@ -356,8 +438,11 @@ export function NotificationChannelForm({
         </div>
       )}
       <div>
-        <label className={labelClass}>{t('notification_form.name')}</label>
+        <label htmlFor={fieldId + '-0'} className={labelClass}>
+          {t('notification_form.name')}
+        </label>
         <input
+          id={fieldId + '-0'}
           type="text"
           value={name}
           onChange={(e) => setName(e.target.value)}
@@ -368,8 +453,8 @@ export function NotificationChannelForm({
 
       <div>
         <label className={labelClass}>{t('notification_form.preset')}</label>
-        <div className="grid grid-cols-2 gap-1 rounded-lg border border-slate-200 bg-slate-50 p-1 dark:border-slate-700 dark:bg-slate-800/60">
-          {(['custom', 'telegram'] as const).map((item) => {
+        <div className="grid grid-cols-3 gap-1 rounded-lg border border-slate-200 bg-slate-50 p-1 dark:border-slate-700 dark:bg-slate-800/60">
+          {(['custom', 'telegram', 'wpush'] as const).map((item) => {
             const active = preset === item;
             return (
               <button
@@ -385,7 +470,9 @@ export function NotificationChannelForm({
               >
                 {item === 'telegram'
                   ? t('notification_form.preset_telegram')
-                  : t('notification_form.preset_custom')}
+                  : item === 'wpush'
+                    ? t('notification_form.preset_wpush')
+                    : t('notification_form.preset_custom')}
               </button>
             );
           })}
@@ -393,15 +480,20 @@ export function NotificationChannelForm({
         <div className={FIELD_HELP_CLASS}>
           {preset === 'telegram'
             ? t('notification_form.preset_telegram_help')
-            : t('notification_form.preset_custom_help')}
+            : preset === 'wpush'
+              ? t('notification_form.preset_wpush_help')
+              : t('notification_form.preset_custom_help')}
         </div>
       </div>
 
       {preset === 'custom' ? (
         <>
           <div>
-            <label className={labelClass}>{t('notification_form.webhook_url')}</label>
+            <label htmlFor={fieldId + '-1'} className={labelClass}>
+              {t('notification_form.webhook_url')}
+            </label>
             <input
+              id={fieldId + '-1'}
               type="url"
               value={url}
               onChange={(e) => setUrl(e.target.value)}
@@ -412,8 +504,11 @@ export function NotificationChannelForm({
           </div>
 
           <div>
-            <label className={labelClass}>{t('notification_form.method')}</label>
+            <label htmlFor={fieldId + '-2'} className={labelClass}>
+              {t('notification_form.method')}
+            </label>
             <select
+              id={fieldId + '-2'}
               value={method}
               onChange={(e) => setMethod(toMethod(e.target.value))}
               className={selectClass}
@@ -428,8 +523,11 @@ export function NotificationChannelForm({
           </div>
 
           <div>
-            <label className={labelClass}>{t('notification_form.payload_type')}</label>
+            <label htmlFor={fieldId + '-3'} className={labelClass}>
+              {t('notification_form.payload_type')}
+            </label>
             <select
+              id={fieldId + '-3'}
               value={payloadType}
               onChange={(e) => setPayloadType(toPayloadType(e.target.value))}
               className={selectClass}
@@ -444,8 +542,11 @@ export function NotificationChannelForm({
           </div>
 
           <div>
-            <label className={labelClass}>{t('notification_form.headers_json')}</label>
+            <label htmlFor={fieldId + '-4'} className={labelClass}>
+              {t('notification_form.headers_json')}
+            </label>
             <textarea
+              id={fieldId + '-4'}
               value={headersJson}
               onChange={(e) => setHeadersJson(e.target.value)}
               className={textareaClass}
@@ -460,12 +561,15 @@ export function NotificationChannelForm({
             <div className={FIELD_HELP_CLASS}>{t('notification_form.headers_help')}</div>
           </div>
         </>
-      ) : (
+      ) : preset === 'telegram' ? (
         <>
           {!telegramUsesSecretRef && (
             <div>
-              <label className={labelClass}>{t('notification_form.telegram_bot_token')}</label>
+              <label htmlFor={fieldId + '-5'} className={labelClass}>
+                {t('notification_form.telegram_bot_token')}
+              </label>
               <input
+                id={fieldId + '-5'}
                 type="password"
                 value={telegramBotToken}
                 onChange={(e) => setTelegramBotToken(e.target.value)}
@@ -482,8 +586,11 @@ export function NotificationChannelForm({
           )}
 
           <div>
-            <label className={labelClass}>{t('notification_form.telegram_chat_id')}</label>
+            <label htmlFor={fieldId + '-6'} className={labelClass}>
+              {t('notification_form.telegram_chat_id')}
+            </label>
             <input
+              id={fieldId + '-6'}
               type="text"
               value={telegramChatId}
               onChange={(e) => setTelegramChatId(e.target.value)}
@@ -505,10 +612,15 @@ export function NotificationChannelForm({
           {showAdvancedTelegram && (
             <div className="space-y-4 border-t border-slate-200 dark:border-slate-700 pt-4">
               <div>
-                <label className={labelClass}>{t('notification_form.telegram_token_source')}</label>
+                <label htmlFor={fieldId + '-7'} className={labelClass}>
+                  {t('notification_form.telegram_token_source')}
+                </label>
                 <select
+                  id={fieldId + '-7'}
                   value={telegramTokenMode}
-                  onChange={(e) => setTelegramTokenMode(e.target.value as TelegramTokenMode)}
+                  onChange={(e) =>
+                    setTelegramTokenMode(e.target.value === 'secret_ref' ? 'secret_ref' : 'token')
+                  }
                   className={selectClass}
                 >
                   <option value="token">
@@ -525,10 +637,11 @@ export function NotificationChannelForm({
 
               {telegramUsesSecretRef ? (
                 <div>
-                  <label className={labelClass}>
+                  <label htmlFor={fieldId + '-8'} className={labelClass}>
                     {t('notification_form.telegram_bot_token_secret_ref')}
                   </label>
                   <input
+                    id={fieldId + '-8'}
                     type="text"
                     value={telegramBotTokenSecretRef}
                     onChange={(e) => setTelegramBotTokenSecretRef(e.target.value)}
@@ -544,8 +657,11 @@ export function NotificationChannelForm({
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
-                  <label className={labelClass}>{t('notification_form.telegram_parse_mode')}</label>
+                  <label htmlFor={fieldId + '-9'} className={labelClass}>
+                    {t('notification_form.telegram_parse_mode')}
+                  </label>
                   <select
+                    id={fieldId + '-9'}
                     value={telegramParseMode}
                     onChange={(e) => setTelegramParseMode(toTelegramParseMode(e.target.value))}
                     className={selectClass}
@@ -557,10 +673,11 @@ export function NotificationChannelForm({
                   </select>
                 </div>
                 <div>
-                  <label className={labelClass}>
+                  <label htmlFor={fieldId + '-10'} className={labelClass}>
                     {t('notification_form.telegram_message_thread_id_optional')}
                   </label>
                   <input
+                    id={fieldId + '-10'}
                     type="number"
                     min={1}
                     value={telegramMessageThreadId}
@@ -572,8 +689,11 @@ export function NotificationChannelForm({
               </div>
 
               <div>
-                <label className={labelClass}>{t('notification_form.timeout_ms')}</label>
+                <label htmlFor={fieldId + '-11'} className={labelClass}>
+                  {t('notification_form.timeout_ms')}
+                </label>
                 <input
+                  id={fieldId + '-11'}
                   type="number"
                   min={1}
                   max={60000}
@@ -584,10 +704,11 @@ export function NotificationChannelForm({
               </div>
 
               <div>
-                <label className={labelClass}>
+                <label htmlFor={fieldId + '-12'} className={labelClass}>
                   {t('notification_form.message_template_optional')}
                 </label>
                 <textarea
+                  id={fieldId + '-12'}
                   value={messageTemplate}
                   onChange={(e) => setMessageTemplate(e.target.value)}
                   className={textareaClass}
@@ -642,13 +763,204 @@ export function NotificationChannelForm({
             </div>
           )}
         </>
+      ) : (
+        <>
+          <div>
+            <label htmlFor={fieldId + '-wpush-0'} className={labelClass}>
+              {t('notification_form.wpush_key_source')}
+            </label>
+            <select
+              id={fieldId + '-wpush-0'}
+              value={wpushTokenMode}
+              onChange={(e) =>
+                setWpushTokenMode(e.target.value === 'secret_ref' ? 'secret_ref' : 'token')
+              }
+              className={selectClass}
+            >
+              <option value="token">{t('notification_form.wpush_key_source_encrypted')}</option>
+              <option value="secret_ref">{t('notification_form.wpush_key_source_secret')}</option>
+            </select>
+          </div>
+
+          {wpushUsesSecretRef && (
+            <div>
+              <label htmlFor={fieldId + '-wpush-1'} className={labelClass}>
+                {t('notification_form.wpush_api_key_secret_ref')}
+              </label>
+              <input
+                id={fieldId + '-wpush-1'}
+                type="text"
+                value={wpushApiKeySecretRef}
+                onChange={(e) => setWpushApiKeySecretRef(e.target.value)}
+                className={inputClass}
+                placeholder="UPTIMER_WPUSH_API_KEY"
+                maxLength={128}
+                pattern="UPTIMER_WPUSH_API_KEY(_[A-Z0-9_]+)?"
+                title="UPTIMER_WPUSH_API_KEY / UPTIMER_WPUSH_API_KEY_OPS"
+                required
+              />
+            </div>
+          )}
+
+          {!wpushUsesSecretRef && (
+            <div>
+              <label htmlFor={fieldId + '-wpush-2'} className={labelClass}>
+                {t('notification_form.wpush_api_key')}
+              </label>
+              <input
+                id={fieldId + '-wpush-2'}
+                type="password"
+                value={wpushApiKey}
+                onChange={(e) => setWpushApiKey(e.target.value)}
+                className={inputClass}
+                placeholder="WPUSH_..."
+                autoComplete="new-password"
+                maxLength={4096}
+                required={!channel || !wpushHasStoredKey}
+              />
+              <div className={FIELD_HELP_CLASS}>
+                {channel && wpushHasStoredKey
+                  ? t('notification_form.wpush_api_key_keep_help')
+                  : t('notification_form.wpush_api_key_help')}
+              </div>
+            </div>
+          )}
+
+          <div>
+            <label htmlFor={fieldId + '-wpush-3'} className={labelClass}>
+              {t('notification_form.wpush_channel')}
+            </label>
+            <input
+              id={fieldId + '-wpush-3'}
+              type="text"
+              value={wpushChannel}
+              onChange={(e) => setWpushChannel(e.target.value)}
+              className={inputClass}
+              placeholder="wechat"
+              maxLength={256}
+              required
+            />
+            <div className={FIELD_HELP_CLASS}>{t('notification_form.wpush_channel_help')}</div>
+          </div>
+
+          <label className="flex items-center gap-2 text-sm text-slate-700 dark:text-slate-300">
+            <input
+              type="checkbox"
+              checked={showAdvancedWpush}
+              onChange={(e) => setShowAdvancedWpush(e.target.checked)}
+            />
+            <span>{t('notification_form.advanced_options')}</span>
+          </label>
+
+          {showAdvancedWpush && (
+            <div className="space-y-4 border-t border-slate-200 dark:border-slate-700 pt-4">
+              <div>
+                <label htmlFor={fieldId + '-wpush-4'} className={labelClass}>
+                  {t('notification_form.wpush_option_optional')}
+                </label>
+                <input
+                  id={fieldId + '-wpush-4'}
+                  type="text"
+                  value={wpushOption}
+                  onChange={(e) => setWpushOption(e.target.value)}
+                  className={inputClass}
+                  placeholder="default"
+                  maxLength={32}
+                />
+                <div className={FIELD_HELP_CLASS}>{t('notification_form.wpush_option_help')}</div>
+              </div>
+
+              <div>
+                <label htmlFor={fieldId + '-wpush-5'} className={labelClass}>
+                  {t('notification_form.wpush_url_optional')}
+                </label>
+                <input
+                  id={fieldId + '-wpush-5'}
+                  type="url"
+                  value={wpushUrl}
+                  onChange={(e) => setWpushUrl(e.target.value)}
+                  className={inputClass}
+                  placeholder="https://status.example.com"
+                />
+              </div>
+
+              <div>
+                <label htmlFor={fieldId + '-wpush-6'} className={labelClass}>
+                  {t('notification_form.timeout_ms')}
+                </label>
+                <input
+                  id={fieldId + '-wpush-6'}
+                  type="number"
+                  min={1}
+                  max={60000}
+                  value={timeoutMs}
+                  onChange={(e) => setTimeoutMs(Number(e.target.value))}
+                  className={inputClass}
+                />
+              </div>
+
+              <div>
+                <label htmlFor={fieldId + '-wpush-7'} className={labelClass}>
+                  {t('notification_form.wpush_title_template_optional')}
+                </label>
+                <input
+                  id={fieldId + '-wpush-7'}
+                  type="text"
+                  value={wpushTitleTemplate}
+                  onChange={(e) => setWpushTitleTemplate(e.target.value)}
+                  className={inputClass}
+                  placeholder="Uptimer · {{event}}"
+                  maxLength={255}
+                />
+              </div>
+
+              <div>
+                <label htmlFor={fieldId + '-wpush-8'} className={labelClass}>
+                  {t('notification_form.message_template_optional')}
+                </label>
+                <textarea
+                  id={fieldId + '-wpush-8'}
+                  value={messageTemplate}
+                  onChange={(e) => setMessageTemplate(e.target.value)}
+                  className={textareaClass}
+                  rows={3}
+                  placeholder={t('notification_form.message_template_placeholder')}
+                />
+              </div>
+
+              <div>
+                <label className={labelClass}>
+                  {t('notification_form.enabled_events_optional')}
+                </label>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {allEvents.map((ev) => (
+                    <label
+                      key={ev}
+                      className="flex items-center gap-2 text-sm text-slate-700 dark:text-slate-300"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={enabledEvents.includes(ev)}
+                        onChange={() => toggleEnabledEvent(ev)}
+                      />
+                      <span>{ev}</span>
+                    </label>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+        </>
       )}
 
       {preset === 'custom' && (
         <>
           <div>
-            <label className={labelClass}>{t('notification_form.timeout_ms')}</label>
+            <label htmlFor={fieldId + '-13'} className={labelClass}>
+              {t('notification_form.timeout_ms')}
+            </label>
             <input
+              id={fieldId + '-13'}
               type="number"
               min={1}
               max={60000}
@@ -659,8 +971,11 @@ export function NotificationChannelForm({
           </div>
 
           <div>
-            <label className={labelClass}>{t('notification_form.message_template_optional')}</label>
+            <label htmlFor={fieldId + '-14'} className={labelClass}>
+              {t('notification_form.message_template_optional')}
+            </label>
             <textarea
+              id={fieldId + '-14'}
               value={messageTemplate}
               onChange={(e) => setMessageTemplate(e.target.value)}
               className={textareaClass}
@@ -671,8 +986,11 @@ export function NotificationChannelForm({
           </div>
 
           <div>
-            <label className={labelClass}>{t('notification_form.payload_template_optional')}</label>
+            <label htmlFor={fieldId + '-15'} className={labelClass}>
+              {t('notification_form.payload_template_optional')}
+            </label>
             <textarea
+              id={fieldId + '-15'}
               value={payloadTemplateJson}
               onChange={(e) => setPayloadTemplateJson(e.target.value)}
               className={textareaClass}
@@ -725,8 +1043,11 @@ export function NotificationChannelForm({
           </label>
           {signingEnabled && (
             <div className="mt-3">
-              <label className={labelClass}>{t('notification_form.signing_secret_ref')}</label>
+              <label htmlFor={fieldId + '-16'} className={labelClass}>
+                {t('notification_form.signing_secret_ref')}
+              </label>
               <input
+                id={fieldId + '-16'}
                 type="text"
                 value={signingSecretRef}
                 onChange={(e) => setSigningSecretRef(e.target.value)}
@@ -738,6 +1059,57 @@ export function NotificationChannelForm({
           )}
         </div>
       )}
+
+      <fieldset className="border-t border-slate-200 pt-4 dark:border-slate-700">
+        <legend className={labelClass}>{t('notification_form.monitor_scope')}</legend>
+        <div className={FIELD_HELP_CLASS}>{t('notification_form.monitor_scope_help')}</div>
+        {monitors &&
+          missingIds.map((id) => (
+            <label
+              key={id}
+              className="flex items-center gap-2 text-sm text-amber-700 dark:text-amber-300"
+            >
+              <input
+                type="checkbox"
+                checked
+                onChange={() => setSelectedMonitorIds((prev) => prev.filter((item) => item !== id))}
+              />
+              {t('notification_form.monitor_scope_missing')} #{id}
+            </label>
+          ))}
+        {monitorOptions.length > 0 ? (
+          <div className="mt-2 max-h-44 space-y-2 overflow-y-auto rounded-lg border border-slate-200 p-3 dark:border-slate-700">
+            {monitorOptions.map((monitor) => (
+              <label
+                key={monitor.id}
+                className="flex items-center gap-2 text-sm text-slate-700 dark:text-slate-300"
+              >
+                <input
+                  type="checkbox"
+                  checked={selectedMonitorIds.includes(monitor.id)}
+                  disabled={
+                    selectedMonitorIds.length >= 200 && !selectedMonitorIds.includes(monitor.id)
+                  }
+                  onChange={() =>
+                    setSelectedMonitorIds((prev) =>
+                      prev.includes(monitor.id)
+                        ? prev.filter((id) => id !== monitor.id)
+                        : [...prev, monitor.id],
+                    )
+                  }
+                />
+                <span>{monitor.name}</span>
+              </label>
+            ))}
+          </div>
+        ) : (
+          <div className="mt-2 text-xs text-slate-400 dark:text-slate-500">
+            {monitors
+              ? t('notification_form.monitor_scope_empty')
+              : t('notification_form.monitor_scope_unavailable')}
+          </div>
+        )}
+      </fieldset>
 
       <div className="flex gap-3 pt-2">
         <Button type="button" variant="secondary" onClick={onCancel} className="flex-1">
